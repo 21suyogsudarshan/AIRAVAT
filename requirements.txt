@@ -1,0 +1,6 @@
+streamlit
+google-genai
+psycopg2-binary
+pydantic
+pillow
+pandas
