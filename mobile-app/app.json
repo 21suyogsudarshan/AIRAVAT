@@ -1,0 +1,3 @@
+{"expo":{"name":"CivicTriage","slug":"civictriage","version":"1.0.0","orientation":"portrait",
+ "android":{"package":"in.civictriage.app","versionCode":1,"permissions":["INTERNET"]},
+ "plugins":[["expo-build-properties",{"android":{"usesCleartextTraffic":true}}]]}}

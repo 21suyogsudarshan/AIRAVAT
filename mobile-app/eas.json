@@ -1,0 +1,2 @@
+{"build":{"preview":{"distribution":"internal","android":{"buildType":"apk"},
+ "env":{"EXPO_PUBLIC_API_URL":"http://YOUR_COMPUTER_LAN_IP:8000"}}}}

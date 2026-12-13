@@ -1,0 +1,4 @@
+{"version":"2.0.0","tasks":[
+ {"label":"1. Start backend and website","type":"shell","command":"bash start.sh","problemMatcher":[]},
+ {"label":"2. Build Android APK","type":"shell","command":"bash build-apk.sh","problemMatcher":[]}
+]}
