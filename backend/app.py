@@ -5,29 +5,46 @@ import hmac
 import html
 import io
 import json
+import math
+import secrets
 import os
 import re
-import socket
 import sys
-import threading
-import time
 import tomllib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import get_args
 
 import pandas as pd
-import requests
 import streamlit as st
-import uvicorn
 
 _BACKEND_DIR = Path(__file__).resolve().parent
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from schemas import WARDS, Department, strip_exif_metadata
+import database as db
+import live_nlp_engine as nlp
+from schemas import (
+    WARDS,
+    ClusterResolve,
+    Decision,
+    Department,
+    GrievanceIn,
+    StageUpdate,
+    strip_exif_metadata,
+)
 
-API = os.getenv("API_URL", "http://127.0.0.1:8000")
 _LOCAL_SECRETS_PATH = _BACKEND_DIR / ".streamlit" / "secrets.toml"
+QUEUE = "GENERAL_HUMAN_TRIAGE_QUEUE"
+SLA_DAYS = 21
+STAGE_LABELS = {
+    1: "1. Logged",
+    2: "2. Officer Verified",
+    3: "3. Department Assigned",
+    4: "4. Field Action",
+    5: "5. Resolved",
+}
+db.init()
 
 st.set_page_config(page_title="CivicTriage AI", page_icon="🏛️", layout="wide")
 
@@ -60,41 +77,7 @@ def _sync_secrets_to_env() -> None:
         os.environ["OFFICER_KEY"] = os.environ["OFFICER_API_KEY"]
 
 
-def _port_open(host: str = "127.0.0.1", port: int = 8000) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=0.3):
-            return True
-    except OSError:
-        return False
-
-
-@st.cache_resource
-def ensure_api_server() -> bool:
-    """Start embedded FastAPI backend on 127.0.0.1:8000 if nothing is listening yet."""
-    _sync_secrets_to_env()
-    if _port_open("127.0.0.1", 8000):
-        return True
-
-    def _run_uvicorn():
-        uvicorn.run("api_server:app", host="127.0.0.1", port=8000, log_level="warning")
-
-    threading.Thread(target=_run_uvicorn, daemon=True).start()
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        try:
-            r = requests.get("http://127.0.0.1:8000/health", timeout=0.4)
-            if r.ok:
-                return True
-        except requests.RequestException:
-            pass
-        if _port_open("127.0.0.1", 8000):
-            return True
-        time.sleep(0.1)
-    return _port_open("127.0.0.1", 8000)
-
-
 _sync_secrets_to_env()
-ensure_api_server()
 
 st.markdown(
     """
@@ -273,26 +256,405 @@ def verify_officer_credentials(officer_id: str, password_or_key: str) -> bool:
     return False
 
 
-def call(method, path, **kw):
-    try:
-        r = requests.request(method, API + path, timeout=30, **kw)
-        if r.ok:
-            return r.json()
-        d = r.json().get("detail")
-        st.error("; ".join(x["msg"] for x in d) if isinstance(d, list) else d)
-    except (requests.RequestException, ValueError):
-        st.error("Cannot reach the API. Check that api_server is running.")
-    return None
+def _evidence_dir() -> Path:
+    d = Path(os.getenv("EVIDENCE_DIR", str(_BACKEND_DIR / "evidence_uploads")))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
-def call_bytes(path, **kw):
+def _direct_error(message: str) -> None:
+    st.error(str(message))
+
+
+def submit_grievance(payload: dict):
     try:
-        r = requests.get(API + path, timeout=20, **kw)
-        if r.ok:
-            return r.content
-    except requests.RequestException:
-        pass
-    return None
+        g = GrievanceIn.model_validate(payload)
+    except Exception as exc:
+        errors = getattr(exc, "errors", lambda: [])()
+        _direct_error("; ".join(str(e.get("msg", "Invalid input")) for e in errors) if errors else str(exc))
+        return None
+
+    labels, engine = nlp.classify(g.complaint_text)
+    conf = labels[0]["confidence"] if labels else 0.0
+    human = conf < 0.60
+    dept = QUEUE if human else labels[0]["department"]
+    triggers: list[str] = []
+    for lbl in labels:
+        for kw in lbl.get("trigger_keywords", []):
+            if kw not in triggers:
+                triggers.append(kw)
+
+    tid = "CT-" + secrets.token_hex(5).upper()
+    created_at = db.now()
+    evidence_file = None
+    photo_sha256 = None
+    if g.photo_base64:
+        b64_payload = g.photo_base64.split(",", 1)[-1]
+        try:
+            raw_bytes = base64.b64decode(b64_payload, validate=True)
+            clean_bytes, ext = strip_exif_metadata(raw_bytes)
+        except Exception as exc:
+            _direct_error(str(exc) if isinstance(exc, ValueError) else "Invalid base64 photo payload")
+            return None
+        photo_sha256 = db.sha_bytes(clean_bytes)
+        evidence_file = f"{tid}.{ext}"
+        (_evidence_dir() / evidence_file).write_bytes(clean_bytes)
+
+    with db.tx() as c:
+        peers = c.execute("SELECT text,cluster_id FROM tickets WHERE ward=?", (g.ward,)).fetchall()
+        cluster = nlp.find_duplicate(g.complaint_text, [tuple(p) for p in peers]) or tid
+        c.execute(
+            """INSERT INTO tickets(
+                id, created_at, source_channel, phone_hash, ward, text, labels, engine,
+                confidence, requires_human_triage, department, status, cluster_id,
+                evidence_file, photo_sha256, trigger_keywords
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                tid, created_at, g.source_channel, g.mobile_number, g.ward, g.complaint_text,
+                json.dumps(labels), engine, conf, int(human), dept, "AWAITING_OFFICER", cluster,
+                evidence_file, photo_sha256, json.dumps(triggers),
+            ),
+        )
+        ledger_payload = {
+            "text_sha256": db.sha(g.complaint_text),
+            "labels": labels,
+            "engine": engine,
+            "department": dept,
+            "status": "AWAITING_OFFICER",
+        }
+        if photo_sha256:
+            ledger_payload["photo_sha256"] = photo_sha256
+        ledger_hash = db.append(c, tid, "TICKET_INGESTED", ledger_payload)
+
+    return {
+        "tracking_id": tid,
+        "status": "AWAITING_OFFICER",
+        "requires_human_triage": human,
+        "ward": g.ward,
+        "created_at": created_at,
+        "ledger_hash": ledger_hash,
+        "photo_attached": bool(evidence_file),
+        "photo_sha256": photo_sha256,
+    }
+
+
+def compute_sla(created_at_iso: str, status: str) -> dict:
+    created = datetime.fromisoformat(created_at_iso)
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    now_dt = datetime.now(timezone.utc)
+    deadline = created + timedelta(days=SLA_DAYS)
+    elapsed_days = max(0, int((now_dt - created).total_seconds() // 86400))
+    rem_seconds = (deadline - now_dt).total_seconds()
+    days_remaining = int(math.ceil(rem_seconds / 86400)) if rem_seconds >= 0 else -int(math.ceil(abs(rem_seconds) / 86400))
+    if status == "RESOLVED":
+        sla_status, badge = "RESOLVED", "Resolved"
+    elif days_remaining <= 0:
+        sla_status, badge = "BREACHED", f"Overdue {abs(days_remaining)}d"
+    elif days_remaining <= 7:
+        sla_status, badge = "WARNING", f"{days_remaining}d left"
+    else:
+        sla_status, badge = "ON_TRACK", f"{days_remaining}d left"
+    return {
+        "sla_days": SLA_DAYS,
+        "deadline": deadline.isoformat(),
+        "days_elapsed": elapsed_days,
+        "days_remaining": days_remaining,
+        "sla_status": sla_status,
+        "badge": badge,
+    }
+
+
+def _build_timeline(ticket_row, ledger_rows: list) -> tuple[int, list[dict]]:
+    status = ticket_row["status"]
+    dept = ticket_row["department"]
+    event_ts: dict[str, str] = {}
+    for row in ledger_rows:
+        event_ts.setdefault(row["event"], row["ts"])
+    logged_ts = event_ts.get("TICKET_INGESTED") or ticket_row["created_at"]
+    verified_ts = event_ts.get("OFFICER_CONFIRM") or event_ts.get("OFFICER_OVERRIDE") or event_ts.get("CLUSTER_RESOLVED")
+    field_ts = event_ts.get("FIELD_ACTION_STARTED")
+    resolved_ts = event_ts.get("TICKET_RESOLVED") or event_ts.get("CLUSTER_RESOLVED")
+    if status == "AWAITING_OFFICER":
+        stage = 1
+    elif status == "ROUTED":
+        stage = 3
+    elif status == "FIELD_ACTION":
+        stage = 4
+    elif status == "RESOLVED":
+        stage = 5
+    else:
+        stage = 1
+    dept_readable = (dept or "").replace("_", " ").title()
+    descriptions = {
+        1: "Your grievance is logged on the tamper-evident municipal ledger and queued for officer review.",
+        2: "A municipal officer has verified your grievance." if stage >= 2 else "Waiting for a municipal officer to review and verify your complaint.",
+        3: f"Assigned to the {dept_readable} department for execution." if stage >= 3 else "Department assignment will occur after officer verification.",
+        4: f"{dept_readable} field crew has initiated on-ground resolution." if stage >= 4 else "Field action will begin once the assigned department schedules dispatch.",
+        5: "Grievance resolved and closed on the municipal audit ledger." if stage >= 5 else "Final confirmation after field work completion.",
+    }
+    timestamps = {
+        1: logged_ts, 2: verified_ts, 3: verified_ts,
+        4: field_ts or (resolved_ts if stage >= 5 else None), 5: resolved_ts,
+    }
+    timeline = []
+    for stage_num in range(1, 6):
+        state = "completed" if stage_num < stage or (stage == 5 and stage_num == 5) else ("current" if stage_num == stage else "pending")
+        timeline.append({"stage": stage_num, "label": STAGE_LABELS[stage_num], "state": state, "timestamp": timestamps[stage_num], "message": descriptions[stage_num]})
+    return stage, timeline
+
+
+def track_grievance(tid: str):
+    clean_tid = tid.strip().upper()
+    with db.tx() as c:
+        ticket = c.execute("SELECT * FROM tickets WHERE id=?", (clean_tid,)).fetchone()
+        if not ticket:
+            _direct_error("Tracking ID not found")
+            return None
+        ledger_rows = c.execute(
+            "SELECT event, ts, payload FROM audit_ledger WHERE ticket_id=? ORDER BY seq ASC", (clean_tid,)
+        ).fetchall()
+    stage, timeline = _build_timeline(ticket, ledger_rows)
+    return {
+        "tracking_id": ticket["id"],
+        "status": ticket["status"],
+        "ward": ticket["ward"],
+        "created_at": ticket["created_at"],
+        "department": ticket["department"] if ticket["status"] != "AWAITING_OFFICER" else None,
+        "stage": stage,
+        "stage_label": STAGE_LABELS[stage],
+        "timeline": timeline,
+        "photo_attached": bool(ticket["evidence_file"]),
+        "sla": compute_sla(ticket["created_at"], ticket["status"]),
+    }
+
+
+def get_officer_queue(status_filter: str = "pending"):
+    where_clause = ""
+    if status_filter == "pending":
+        where_clause = "WHERE status='AWAITING_OFFICER'"
+    elif status_filter == "triaged":
+        where_clause = "WHERE status IN ('ROUTED', 'FIELD_ACTION', 'RESOLVED')"
+    with db.tx() as c:
+        rows = c.execute(
+            f"""SELECT id, created_at, ward, text, labels, engine, confidence, requires_human_triage,
+                department, status, cluster_id, evidence_file, photo_sha256, trigger_keywords
+                FROM tickets {where_clause} ORDER BY created_at ASC"""
+        ).fetchall()
+        cluster_counts = {
+            r["cluster_id"]: r["cnt"]
+            for r in c.execute("SELECT cluster_id, COUNT(*) AS cnt FROM tickets GROUP BY cluster_id").fetchall()
+        }
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["labels"] = json.loads(item["labels"]) if item["labels"] else []
+        item["trigger_keywords"] = json.loads(item["trigger_keywords"]) if item.get("trigger_keywords") else []
+        item["photo_attached"] = bool(item.pop("evidence_file", None))
+        item["cluster_size"] = cluster_counts.get(item["cluster_id"], 1)
+        item["sla"] = compute_sla(item["created_at"], item["status"])
+        out.append(item)
+    return out
+
+
+def get_evidence(tid: str):
+    with db.tx() as c:
+        ticket = c.execute("SELECT evidence_file FROM tickets WHERE id=?", (tid,)).fetchone()
+    if not ticket or not ticket["evidence_file"]:
+        return None
+    path = _evidence_dir() / ticket["evidence_file"]
+    return path.read_bytes() if path.is_file() else None
+
+
+def decide_ticket(tid: str, payload: dict):
+    try:
+        decision = Decision.model_validate(payload)
+    except Exception as exc:
+        errors = getattr(exc, "errors", lambda: [])()
+        _direct_error("; ".join(str(e.get("msg", "Invalid input")) for e in errors) if errors else str(exc))
+        return None
+    with db.tx() as c:
+        ticket = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+        if not ticket:
+            _direct_error("Ticket not found")
+            return None
+        if ticket["status"] != "AWAITING_OFFICER":
+            _direct_error("Already signed off")
+            return None
+        if decision.action == "CONFIRM" and ticket["department"] == QUEUE:
+            _direct_error("Human triage ticket: use Override and pick a department")
+            return None
+        dept = decision.department or ticket["department"]
+        c.execute("UPDATE tickets SET department=?, status='ROUTED' WHERE id=?", (dept, tid))
+        db.append(c, tid, "OFFICER_" + decision.action, {
+            "officer_id": decision.officer_id, "department": dept,
+            "reason": decision.reason, "status": "ROUTED",
+        })
+    return {"tracking_id": tid, "department": dept, "status": "ROUTED"}
+
+
+def update_ticket_stage(tid: str, payload: dict):
+    try:
+        update = StageUpdate.model_validate(payload)
+    except Exception as exc:
+        errors = getattr(exc, "errors", lambda: [])()
+        _direct_error("; ".join(str(e.get("msg", "Invalid input")) for e in errors) if errors else str(exc))
+        return None
+    with db.tx() as c:
+        ticket = c.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+        if not ticket:
+            _direct_error("Ticket not found")
+            return None
+        if ticket["status"] == "AWAITING_OFFICER":
+            _direct_error("Ticket must be verified by an officer before advancing field stage")
+            return None
+        if ticket["status"] == "RESOLVED":
+            _direct_error("Ticket is already resolved")
+            return None
+        if update.action == "FIELD_ACTION":
+            if ticket["status"] != "ROUTED":
+                _direct_error("Field action can only start from ROUTED status")
+                return None
+            new_status, event = "FIELD_ACTION", "FIELD_ACTION_STARTED"
+        else:
+            new_status, event = "RESOLVED", "TICKET_RESOLVED"
+        c.execute("UPDATE tickets SET status=? WHERE id=?", (new_status, tid))
+        db.append(c, tid, event, {
+            "officer_id": update.officer_id, "department": ticket["department"],
+            "reason": update.reason, "status": new_status,
+        })
+    return {"tracking_id": tid, "department": ticket["department"], "status": new_status}
+
+
+def get_clusters():
+    with db.tx() as c:
+        groups = c.execute(
+            """SELECT cluster_id, ward, COUNT(*) AS reports, MIN(created_at) AS oldest_created_at
+               FROM tickets GROUP BY cluster_id, ward HAVING COUNT(*)>1
+               ORDER BY reports DESC, oldest_created_at ASC"""
+        ).fetchall()
+        out = []
+        for group in groups:
+            children = c.execute(
+                "SELECT id, status, department FROM tickets WHERE cluster_id=? ORDER BY created_at ASC",
+                (group["cluster_id"],),
+            ).fetchall()
+            open_reports = sum(1 for child in children if child["status"] != "RESOLVED")
+            resolved_reports = sum(1 for child in children if child["status"] == "RESOLVED")
+            concrete_depts = sorted({child["department"] for child in children if child["department"] != QUEUE})
+            has_human_triage = any(child["department"] == QUEUE and child["status"] != "RESOLVED" for child in children)
+            cluster_status = "RESOLVED" if open_reports == 0 else "OPEN"
+            out.append({
+                "cluster_id": group["cluster_id"],
+                "ward": group["ward"],
+                "reports": group["reports"],
+                "open_reports": open_reports,
+                "resolved_reports": resolved_reports,
+                "tickets": ", ".join(child["id"] for child in children),
+                "ticket_list": [dict(child) for child in children],
+                "departments": concrete_depts,
+                "requires_department_choice": has_human_triage and not concrete_depts,
+                "oldest_created_at": group["oldest_created_at"],
+                "sla": compute_sla(group["oldest_created_at"], cluster_status),
+            })
+    return out
+
+
+def resolve_cluster(cluster_id: str, payload: dict):
+    try:
+        request = ClusterResolve.model_validate(payload)
+    except Exception as exc:
+        errors = getattr(exc, "errors", lambda: [])()
+        _direct_error("; ".join(str(e.get("msg", "Invalid input")) for e in errors) if errors else str(exc))
+        return None
+    with db.tx() as c:
+        rows = c.execute("SELECT * FROM tickets WHERE cluster_id=? ORDER BY created_at ASC", (cluster_id,)).fetchall()
+        if not rows:
+            _direct_error("Cluster not found")
+            return None
+        open_rows = [row for row in rows if row["status"] != "RESOLVED"]
+        if not open_rows:
+            _direct_error("All tickets in this cluster are already resolved")
+            return None
+        fallback_dept = request.department
+        if not fallback_dept:
+            concrete = [row["department"] for row in rows if row["department"] != QUEUE]
+            fallback_dept = concrete[0] if concrete else None
+        if any(row["department"] == QUEUE for row in open_rows) and not fallback_dept:
+            _direct_error("Select a department to resolve human-triage tickets in this cluster")
+            return None
+        updated_ids = []
+        for row in open_rows:
+            final_dept = request.department or (fallback_dept if row["department"] == QUEUE else row["department"])
+            c.execute("UPDATE tickets SET department=?, status='RESOLVED' WHERE id=?", (final_dept, row["id"]))
+            db.append(c, row["id"], "CLUSTER_RESOLVED", {
+                "officer_id": request.officer_id, "cluster_id": cluster_id,
+                "department": final_dept, "reason": request.reason, "status": "RESOLVED",
+            })
+            updated_ids.append(row["id"])
+    return {"cluster_id": cluster_id, "updated_count": len(updated_ids), "updated_tickets": updated_ids, "status": "RESOLVED"}
+
+
+def get_analytics():
+    with db.tx() as c:
+        tickets = c.execute("SELECT * FROM tickets ORDER BY created_at DESC").fetchall()
+        triage_events = c.execute(
+            """SELECT ticket_id, MIN(ts) AS triaged_at FROM audit_ledger
+               WHERE event IN ('OFFICER_CONFIRM', 'OFFICER_OVERRIDE', 'CLUSTER_RESOLVED')
+               GROUP BY ticket_id"""
+        ).fetchall()
+        cluster_count = c.execute(
+            "SELECT COUNT(*) AS cnt FROM (SELECT cluster_id FROM tickets GROUP BY cluster_id HAVING COUNT(*)>1) AS sub"
+        ).fetchone()["cnt"]
+    triage_map = {row["ticket_id"]: row["triaged_at"] for row in triage_events}
+    ward_counts, dept_counts, status_counts, latencies, audit_rows = {}, {}, {}, [], []
+    sla_breached = 0
+    for ticket in tickets:
+        ward_counts[ticket["ward"]] = ward_counts.get(ticket["ward"], 0) + 1
+        dept_counts[ticket["department"]] = dept_counts.get(ticket["department"], 0) + 1
+        status_counts[ticket["status"]] = status_counts.get(ticket["status"], 0) + 1
+        sla = compute_sla(ticket["created_at"], ticket["status"])
+        if sla["sla_status"] == "BREACHED":
+            sla_breached += 1
+        triaged_at = triage_map.get(ticket["id"])
+        latency_min = None
+        if triaged_at:
+            created = datetime.fromisoformat(ticket["created_at"])
+            triaged = datetime.fromisoformat(triaged_at)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if triaged.tzinfo is None:
+                triaged = triaged.replace(tzinfo=timezone.utc)
+            latency_min = round(max(0.0, (triaged - created).total_seconds() / 60.0), 2)
+            latencies.append(latency_min)
+        audit_rows.append({
+            "tracking_id": ticket["id"], "created_at": ticket["created_at"], "ward": ticket["ward"],
+            "department": ticket["department"], "status": ticket["status"], "engine": ticket["engine"],
+            "confidence": ticket["confidence"], "requires_human_triage": bool(ticket["requires_human_triage"]),
+            "cluster_id": ticket["cluster_id"], "sla_days_remaining": sla["days_remaining"],
+            "sla_status": sla["sla_status"], "triaged_at": triaged_at or "",
+            "triage_latency_minutes": latency_min if latency_min is not None else "",
+        })
+    avg_latency = round(sum(latencies) / len(latencies), 2) if latencies else None
+    return {
+        "total_tickets": len(tickets),
+        "pending_triage": status_counts.get("AWAITING_OFFICER", 0),
+        "routed_or_active": status_counts.get("ROUTED", 0) + status_counts.get("FIELD_ACTION", 0),
+        "resolved": status_counts.get("RESOLVED", 0),
+        "sla_breached": sla_breached,
+        "cluster_count": cluster_count,
+        "avg_triage_latency_minutes": avg_latency,
+        "triaged_count": len(latencies),
+        "ward_distribution": [{"ward": ward, "count": count} for ward, count in sorted(ward_counts.items(), key=lambda item: (-item[1], item[0]))],
+        "department_distribution": [{"department": dept, "count": count} for dept, count in sorted(dept_counts.items(), key=lambda item: (-item[1], item[0]))],
+        "audit_rows": audit_rows,
+    }
+
+
+def get_ledger():
+    with db.tx() as c:
+        rows = [dict(row) for row in c.execute("SELECT * FROM audit_ledger ORDER BY seq DESC LIMIT 200")]
+    return {"verification": db.verify(), "entries": rows}
 
 
 def highlight_keywords(text: str, keywords: list[str]) -> str:
@@ -469,7 +831,7 @@ with tab_submit:
                 photo_ok = False
 
         if photo_ok:
-            res = call("POST", "/api/grievances", json=payload)
+            res = submit_grievance(payload)
             if res:
                 st.session_state.last_receipt = res
                 st.session_state.n += 1  # Reset all widgets cleanly to blank
@@ -485,7 +847,7 @@ with tab_track:
         tid_input = st.text_input("Tracking ID", value="", placeholder="CT-XXXXXXXXXX")
         go = st.form_submit_button("Check Status", type="primary")
     if go and tid_input.strip():
-        res = call("GET", f"/api/track/{requests.utils.quote(tid_input.strip(), safe='')}")
+        res = track_grievance(tid_input.strip())
         if res:
             st.session_state.last_track = res
 
@@ -524,7 +886,6 @@ with tab_track:
 # ---------------------------------------------------------------------------
 if st.session_state.officer_authenticated:
     api_key = _get_secret("OFFICER_API_KEY")
-    H = {"X-Officer-Key": api_key}
     officer_id = st.session_state.officer_id
     depts = list(get_args(Department))
 
@@ -548,7 +909,7 @@ if st.session_state.officer_authenticated:
             st.error("OFFICER_API_KEY is not configured on the server.")
             items = None
         else:
-            items = call("GET", f"/api/officer/queue?status_filter={filter_param}", headers=H)
+            items = get_officer_queue(filter_param)
 
         if items == []:
             st.info(f"No tickets matching '{filter_choice}'.")
@@ -600,7 +961,7 @@ if st.session_state.officer_authenticated:
 
                 if t.get("photo_attached"):
                     with st.expander("View Sanitized Photo Evidence (EXIF Stripped)"):
-                        img_bytes = call_bytes(f"/api/officer/tickets/{t['id']}/evidence", headers=H)
+                        img_bytes = get_evidence(t["id"])
                         if img_bytes:
                             st.image(img_bytes, width=380)
 
@@ -630,7 +991,7 @@ if st.session_state.officer_authenticated:
                         body = {"action": "CONFIRM", "officer_id": officer_id}
                     if b.button("Override Department", key="o_" + t["id"], use_container_width=True):
                         body = {"action": "OVERRIDE", "officer_id": officer_id, "department": dept, "reason": why}
-                    if body and call("POST", f"/api/officer/tickets/{t['id']}/decision", json=body, headers=H):
+                    if body and decide_ticket(t["id"], body):
                         st.rerun()
                 elif t["status"] in ("ROUTED", "FIELD_ACTION"):
                     s_note = st.text_input(
@@ -643,26 +1004,22 @@ if st.session_state.officer_authenticated:
                     if t["status"] == "ROUTED" and b1.button(
                         "Start Field Action", key="fa_" + t["id"], use_container_width=True
                     ):
-                        if call(
-                            "POST",
-                            f"/api/officer/tickets/{t['id']}/stage",
-                            json={"action": "FIELD_ACTION", "officer_id": officer_id, "reason": s_note},
-                            headers=H,
+                        if update_ticket_stage(
+                            t["id"],
+                            {"action": "FIELD_ACTION", "officer_id": officer_id, "reason": s_note},
                         ):
                             st.rerun()
                     if b2.button("Mark Resolved", key="rs_" + t["id"], type="primary", use_container_width=True):
-                        if call(
-                            "POST",
-                            f"/api/officer/tickets/{t['id']}/stage",
-                            json={"action": "RESOLVE", "officer_id": officer_id, "reason": s_note},
-                            headers=H,
+                        if update_ticket_stage(
+                            t["id"],
+                            {"action": "RESOLVE", "officer_id": officer_id, "reason": s_note},
                         ):
                             st.rerun()
 
     # Tab 4: Spatial Clusters (with Resolve Entire Cluster)
     with tab_clusters:
         st.subheader("Spatial Duplicate Clusters")
-        cluster_rows = call("GET", "/api/officer/clusters", headers=H) if api_key else None
+        cluster_rows = get_clusters() if api_key else None
         if not cluster_rows:
             st.info("No duplicate clusters detected yet.")
         else:
@@ -714,12 +1071,7 @@ if st.session_state.officer_authenticated:
                             payload = {"officer_id": officer_id, "reason": c_reason}
                             if c_dept:
                                 payload["department"] = c_dept
-                            res = call(
-                                "POST",
-                                f"/api/officer/clusters/{c['cluster_id']}/resolve",
-                                json=payload,
-                                headers=H,
-                            )
+                            res = resolve_cluster(c["cluster_id"], payload)
                             if res:
                                 st.success(f"Resolved {res['updated_count']} tickets in cluster {c['cluster_id']}.")
                                 st.rerun()
@@ -727,7 +1079,7 @@ if st.session_state.officer_authenticated:
     # Tab 5: Executive Analytics
     with tab_analytics:
         st.subheader("Executive Commissioner Analytics")
-        ana = call("GET", "/api/officer/analytics", headers=H) if api_key else None
+        ana = get_analytics() if api_key else None
         if ana:
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("Total Grievances", ana["total_tickets"])
@@ -788,7 +1140,7 @@ if st.session_state.officer_authenticated:
     # Tab 6: SHA-256 Audit Ledger
     with tab_ledger:
         st.subheader("Tamper-Evident SHA-256 Audit Ledger")
-        if api_key and (res := call("GET", "/api/officer/ledger", headers=H)):
+        if api_key and (res := get_ledger()):
             v = res["verification"]
             if v["valid"]:
                 st.success(f"Chain verified ({v['entries']} entries). Head: {v['head']}")
