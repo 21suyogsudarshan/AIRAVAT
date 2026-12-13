@@ -7,17 +7,94 @@ import io
 import json
 import os
 import re
+import socket
+import sys
+import threading
+import time
+import tomllib
+from pathlib import Path
 from typing import get_args
 
 import pandas as pd
 import requests
 import streamlit as st
+import uvicorn
+
+_BACKEND_DIR = Path(__file__).resolve().parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 from schemas import WARDS, Department, strip_exif_metadata
 
-API = os.getenv("API_URL", "http://localhost:8000")
+API = os.getenv("API_URL", "http://127.0.0.1:8000")
+_LOCAL_SECRETS_PATH = _BACKEND_DIR / ".streamlit" / "secrets.toml"
 
 st.set_page_config(page_title="CivicTriage AI", page_icon="🏛️", layout="wide")
+
+
+def _sync_secrets_to_env() -> None:
+    """Copy st.secrets (and backend/.streamlit/secrets.toml) scalar keys into os.environ if missing."""
+    sources: list[dict] = []
+    try:
+        sources.append(dict(st.secrets))
+    except Exception:
+        pass
+    if _LOCAL_SECRETS_PATH.is_file():
+        try:
+            with _LOCAL_SECRETS_PATH.open("rb") as f:
+                sources.append(tomllib.load(f))
+        except Exception:
+            pass
+
+    for src in sources:
+        for k, v in src.items():
+            if isinstance(v, (str, int, float, bool)):
+                key_name = str(k)
+                val_str = str(v).strip()
+                if val_str and not os.environ.get(key_name, "").strip():
+                    os.environ[key_name] = val_str
+
+    if os.environ.get("OFFICER_KEY") and not os.environ.get("OFFICER_API_KEY"):
+        os.environ["OFFICER_API_KEY"] = os.environ["OFFICER_KEY"]
+    elif os.environ.get("OFFICER_API_KEY") and not os.environ.get("OFFICER_KEY"):
+        os.environ["OFFICER_KEY"] = os.environ["OFFICER_API_KEY"]
+
+
+def _port_open(host: str = "127.0.0.1", port: int = 8000) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+@st.cache_resource
+def ensure_api_server() -> bool:
+    """Start embedded FastAPI backend on 127.0.0.1:8000 if nothing is listening yet."""
+    _sync_secrets_to_env()
+    if _port_open("127.0.0.1", 8000):
+        return True
+
+    def _run_uvicorn():
+        uvicorn.run("api_server:app", host="127.0.0.1", port=8000, log_level="warning")
+
+    threading.Thread(target=_run_uvicorn, daemon=True).start()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            r = requests.get("http://127.0.0.1:8000/health", timeout=0.4)
+            if r.ok:
+                return True
+        except requests.RequestException:
+            pass
+        if _port_open("127.0.0.1", 8000):
+            return True
+        time.sleep(0.1)
+    return _port_open("127.0.0.1", 8000)
+
+
+_sync_secrets_to_env()
+ensure_api_server()
 
 st.markdown(
     """
@@ -128,13 +205,25 @@ def _get_secret(key: str, default: str = "") -> str:
     if val:
         return val
     try:
-        return str(st.secrets.get(key, default)).strip()
+        sval = str(st.secrets.get(key, "")).strip()
+        if sval:
+            return sval
     except Exception:
-        return default
+        pass
+    if _LOCAL_SECRETS_PATH.is_file():
+        try:
+            with _LOCAL_SECRETS_PATH.open("rb") as f:
+                data = tomllib.load(f)
+            tval = str(data.get(key, "")).strip()
+            if tval:
+                return tval
+        except Exception:
+            pass
+    return default
 
 
 def _load_officer_hashes() -> dict[str, str]:
-    """Load officer_id -> 'salt$sha256' from environment variables or st.secrets."""
+    """Load officer_id -> 'salt$sha256' from environment variables, st.secrets, or local secrets.toml."""
     records: dict[str, str] = {}
     env_json = os.getenv("OFFICER_CREDENTIALS_JSON", "").strip()
     if env_json:
@@ -155,6 +244,15 @@ def _load_officer_hashes() -> dict[str, str]:
                 records[str(k)] = str(v)
     except Exception:
         pass
+    if _LOCAL_SECRETS_PATH.is_file():
+        try:
+            with _LOCAL_SECRETS_PATH.open("rb") as f:
+                data = tomllib.load(f)
+            if isinstance(data.get("officers"), dict):
+                for k, v in data["officers"].items():
+                    records.setdefault(str(k), str(v))
+        except Exception:
+            pass
     return records
 
 
