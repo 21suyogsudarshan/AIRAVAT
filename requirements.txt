@@ -1,7 +1,8 @@
-streamlit
-google-genai
-psycopg2-binary
-pydantic
 pillow
+fastapi
+google-genai
 pandas
+psycopg[binary]
+pydantic
 scikit-learn
+streamlit
